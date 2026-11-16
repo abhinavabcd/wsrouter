@@ -154,8 +154,9 @@ type server struct {
 	certificate  atomic.Pointer[tls.Certificate]
 
 	refreshMu     sync.Mutex
-	peerDials     sync.Map // peer ID -> *sync.Mutex; only used when establishing a link
 	peerMu        sync.RWMutex
+	peerRetry     map[uint64]time.Time // earliest next dial after a failed one; guarded by peerMu
+	peerRefresh   atomic.Int64         // last membership refresh triggered by a failed dial
 	peerLinks     map[uint64]*peerLink
 	allPeerLinks  map[*peerLink]struct{}
 	mu            sync.RWMutex
@@ -234,6 +235,7 @@ type peerLink struct {
 	done     chan struct{}
 	once     sync.Once
 	mu       sync.Mutex
+	dialed   bool // false while an outbound link is still connecting; history is then kept whole
 	history  []replayRecord
 	head     int
 	data     frameQueue // both queues and history are guarded by mu
@@ -322,6 +324,7 @@ func newServer(id uint64, addr, clusterAddr string) *server {
 		pingWake:     make(chan struct{}, 1),
 		members:      make(map[uint64]member),
 		peerLinks:    make(map[uint64]*peerLink),
+		peerRetry:    make(map[uint64]time.Time),
 		allPeerLinks: make(map[*peerLink]struct{}),
 		nodes:        make(map[string]*nodeState),
 		packetPrefix: fmt.Sprintf("%x-%x-", id, time.Now().UnixNano()),
@@ -1012,14 +1015,13 @@ func (s *server) routePacket(ctx context.Context, p packet) error {
 		if p.hops >= 4 {
 			return errors.New("peer routing exceeded four hops")
 		}
+		// Never waits on the network: a link that is still dialing queues the packet,
+		// and an unreachable peer fails here until its retry time.
 		link, err := s.getPeerLink(owner)
 		if err == nil {
 			err = link.enqueue(ctx, p)
 		}
 		if err == nil || attempt == 1 {
-			return err
-		}
-		if err := s.refreshOnce(ctx); err != nil {
 			return err
 		}
 	}
@@ -1877,58 +1879,92 @@ func (s *server) peer(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// Peer failure handling: routing workers must never block on a peer.
+//   - getPeerLink returns at once. A missing link is created in a dialing state and
+//     packets queue on it (bounded by the link's byte limits) while dial() connects.
+//   - A failed dial sets a one-second retry time, during which packets for that peer
+//     fail immediately with a failed status instead of queueing or redialing.
+//   - The failed dial, not the worker, refreshes membership (at most once a minute),
+//     then closes the link; close() replays the queued packets against the new ring.
 func (s *server) getPeerLink(owner peer) (*peerLink, error) {
 	s.peerMu.RLock()
+	link := s.peerLinks[owner.ID]
+	s.peerMu.RUnlock()
+	if link != nil {
+		select {
+		case <-link.done:
+		default:
+			return link, nil
+		}
+	}
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	// Another request may have started this link while we waited.
 	if link := s.peerLinks[owner.ID]; link != nil {
 		select {
 		case <-link.done:
 		default:
-			s.peerMu.RUnlock()
 			return link, nil
 		}
 	}
-	s.peerMu.RUnlock()
-	dial, _ := s.peerDials.LoadOrStore(owner.ID, &sync.Mutex{})
-	lock := dial.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
-	// Another request may have established this peer while we waited.
-	s.peerMu.RLock()
-	if link := s.peerLinks[owner.ID]; link != nil {
-		select {
-		case <-link.done:
-		default:
-			s.peerMu.RUnlock()
-			return link, nil
-		}
+	if time.Now().Before(s.peerRetry[owner.ID]) {
+		return nil, errors.New("peer unavailable")
 	}
-	s.peerMu.RUnlock()
-	address := "ws" + strings.TrimPrefix(owner.Addr, "http") + "/peer"
+	link = &peerLink{server: s, peerID: owner.ID, ready: make(chan struct{}, 1), done: make(chan struct{})}
+	s.peerLinks[owner.ID] = link
+	s.allPeerLinks[link] = struct{}{}
+	go link.dial(owner)
+	return link, nil
+}
+
+func (link *peerLink) dial(owner peer) {
+	s := link.server
 	headers := http.Header{}
 	headers.Set("X-Server-ID", strconv.FormatUint(s.id, 10))
 	headers.Set("X-Peer-Batching", "1")
 	headers.Set("X-Node-ID", s.serverNodeID)
-	s.mu.RLock()
-	token := s.serverToken
-	s.mu.RUnlock()
-	headers.Set("Authorization", "Bearer "+token)
+	headers.Set("Authorization", "Bearer "+s.serverToken)
 	dialer := &websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 10 * time.Second}
 	if transport, ok := s.httpClient.Transport.(*http.Transport); ok {
 		dialer.TLSClientConfig = transport.TLSClientConfig
 		dialer.NetDialContext = transport.DialContext
 	}
-	conn, resp, err := dialer.Dial(address, headers)
+	conn, resp, err := dialer.Dial("ws"+strings.TrimPrefix(owner.Addr, "http")+"/peer", headers)
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
 		}
-		return nil, err
+		now := time.Now()
+		s.peerMu.Lock()
+		s.peerRetry[link.peerID] = now.Add(time.Second)
+		s.peerMu.Unlock()
+		if last := s.peerRefresh.Load(); now.UnixNano()-last > int64(time.Minute) && s.peerRefresh.CompareAndSwap(last, now.UnixNano()) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := s.refreshOnce(ctx); err != nil {
+				log.Printf("cluster refresh after failed peer dial: %v", err)
+			}
+			cancel()
+		}
+		link.close()
+		return
 	}
-	return s.addPeerLink(owner.ID, conn, resp.Header.Get("X-Peer-Batching") == "1"), nil
+	s.peerMu.Lock()
+	delete(s.peerRetry, link.peerID)
+	s.peerMu.Unlock()
+	now := time.Now()
+	link.mu.Lock()
+	link.conn, link.batch, link.dialed = conn, resp.Header.Get("X-Peer-Batching") == "1", true
+	// Packets queued while dialing start their replay window now, when they can first be written.
+	for i := link.head; i < len(link.history); i++ {
+		link.history[i].sentAt = now
+	}
+	link.mu.Unlock()
+	go link.writeLoop()
+	link.readLoop()
 }
 
 func (s *server) addPeerLink(peerID uint64, conn *websocket.Conn, batch bool) *peerLink {
-	link := &peerLink{batch: batch, server: s, peerID: peerID, conn: conn, ready: make(chan struct{}, 1), done: make(chan struct{})}
+	link := &peerLink{batch: batch, dialed: true, server: s, peerID: peerID, conn: conn, ready: make(chan struct{}, 1), done: make(chan struct{})}
 	s.peerMu.Lock()
 	old := s.peerLinks[link.peerID]
 	if old == nil {
@@ -2108,14 +2144,18 @@ func (link *peerLink) recordLocked(p packet, now time.Time) {
 	if p.replays >= 3 {
 		return
 	}
-	link.history, link.head = pruneHistory(link.history, link.head, now.Add(-3*time.Second))
+	if link.dialed {
+		link.history, link.head = pruneHistory(link.history, link.head, now.Add(-3*time.Second))
+	}
 	link.history = append(link.history, replayRecord{packet: &p, sentAt: now})
 }
 
 func (link *peerLink) close() {
 	link.once.Do(func() {
 		close(link.done)
-		link.conn.Close()
+		if link.conn != nil {
+			link.conn.Close()
+		}
 		s := link.server
 		s.peerMu.Lock()
 		delete(s.allPeerLinks, link)
@@ -2130,7 +2170,9 @@ func (link *peerLink) close() {
 		}
 		s.peerMu.Unlock()
 		link.mu.Lock()
-		link.history, link.head = pruneHistory(link.history, link.head, time.Now().Add(-3*time.Second))
+		if link.dialed {
+			link.history, link.head = pruneHistory(link.history, link.head, time.Now().Add(-3*time.Second))
+		}
 		replay := link.history[link.head:]
 		link.history, link.head = nil, 0
 		link.data, link.feedback = frameQueue{}, frameQueue{}
@@ -2156,7 +2198,9 @@ func (s *server) cleanupPeerLinks(now time.Time) {
 	s.peerMu.Unlock()
 	for _, link := range links {
 		link.mu.Lock()
-		link.history, link.head = pruneHistory(link.history, link.head, now.Add(-3*time.Second))
+		if link.dialed {
+			link.history, link.head = pruneHistory(link.history, link.head, now.Add(-3*time.Second))
+		}
 		link.mu.Unlock()
 	}
 }

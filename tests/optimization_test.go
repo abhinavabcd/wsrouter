@@ -15,26 +15,15 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func TestEstablishedPeerBypassesDialLock(t *testing.T) {
+func TestPeerLinkIsReused(t *testing.T) {
 	servers, _ := startCluster(t, 2)
 	owner := peer{ID: servers[1].id, Addr: servers[1].addr}
 	want, err := servers[0].getPeerLink(owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := servers[0].peerDials.Load(owner.ID)
-	lock := raw.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
-	done := make(chan *peerLink, 1)
-	go func() { got, _ := servers[0].getPeerLink(owner); done <- got }()
-	select {
-	case got := <-done:
-		if got != want {
-			t.Fatal("did not reuse established peer")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("established peer waited for a dial lock")
+	if got, _ := servers[0].getPeerLink(owner); got != want {
+		t.Fatal("did not reuse established peer")
 	}
 }
 
