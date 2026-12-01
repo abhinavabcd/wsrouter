@@ -39,7 +39,7 @@ func TestPublishedRingDoesNotAliasInput(t *testing.T) {
 }
 
 func TestOutgoingQueueLimitsDoNotRecordRejectedPackets(t *testing.T) {
-	cl := &client{done: make(chan struct{}), send: make(chan outbound, 8)}
+	cl := &client{done: make(chan struct{}), sendReady: make(chan struct{}, 1)}
 	data := make([]byte, 1<<20)
 	for range 4 {
 		if !cl.queue(outbound{data: data}) {
@@ -48,6 +48,26 @@ func TestOutgoingQueueLimitsDoNotRecordRejectedPackets(t *testing.T) {
 	}
 	if cl.queue(outbound{data: []byte("extra")}) || cl.queuedBytes.Load() != 4<<20 {
 		t.Fatal("client queue exceeded its byte allowance or leaked accounting")
+	}
+	drain := func() {
+		for {
+			if _, ok := cl.popSend(); !ok {
+				return
+			}
+		}
+	}
+	drain()
+	for range 4096 {
+		if !cl.queue(outbound{data: []byte("x")}) {
+			t.Fatal("queue rejected a message inside its 4,096-entry allowance")
+		}
+	}
+	if cl.queue(outbound{data: []byte("x")}) {
+		t.Fatal("client queue exceeded 4,096 entries")
+	}
+	drain()
+	if cl.queuedBytes.Load() != 0 || cap(cl.send) != 0 {
+		t.Fatal("drained client queue kept bytes or its buffer")
 	}
 	link := &peerLink{done: make(chan struct{}), ready: make(chan struct{}, 1)}
 	p := packet{Dest: "dest", Type: "data", Payload: "first"}

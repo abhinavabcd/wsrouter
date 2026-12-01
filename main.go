@@ -127,13 +127,19 @@ type client struct {
 	sent            []replayRecord // guarded by state.mu
 	sentHead        int
 	normalClose     atomic.Bool
-	send            chan outbound
-	done            chan struct{}
-	once            sync.Once
-	queuedBytes     atomic.Int64
-	pendingBytes    atomic.Int64
-	server          *server
-	state           *nodeState
+	// Outgoing queue: grows on demand and is released when drained, so an idle socket
+	// holds none. It is bounded by 4,096 messages and 4 MiB. A dead client is detected
+	// by writeLoop's 10-second write deadline, so the queue must absorb about that long.
+	sendMu       sync.Mutex
+	send         []outbound
+	sendHead     int
+	sendReady    chan struct{}
+	done         chan struct{}
+	once         sync.Once
+	queuedBytes  atomic.Int64
+	pendingBytes atomic.Int64
+	server       *server
+	state        *nodeState
 }
 
 type server struct {
@@ -626,7 +632,7 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return nil
 	}
-	cl := &client{socketID: s.packetPrefix + "s" + strconv.FormatUint(s.nextPacketID.Add(1), 36), pingIndex: -1, ping: make(chan struct{}, 1), conn: conn, nodeID: c.NodeID, xSrcID: c.XSrcID, nodeType: c.NodeType, keepAlive: keepAlive, send: make(chan outbound, 1024), done: make(chan struct{}), server: s}
+	cl := &client{socketID: s.packetPrefix + "s" + strconv.FormatUint(s.nextPacketID.Add(1), 36), pingIndex: -1, ping: make(chan struct{}, 1), conn: conn, nodeID: c.NodeID, xSrcID: c.XSrcID, nodeType: c.NodeType, keepAlive: keepAlive, sendReady: make(chan struct{}, 1), done: make(chan struct{}), server: s}
 	var evicted []*client
 	s.mu.Lock()
 	state := s.lockNode(c.NodeID, c.RP5)
@@ -1492,39 +1498,81 @@ func (s *server) heartbeatLoop() {
 func (cl *client) writeLoop() {
 	defer cl.close()
 	for {
+		// Pings are checked first so a continuously busy queue cannot starve them.
 		select {
 		case <-cl.done:
 			return
-		case msg := <-cl.send:
-			cl.queuedBytes.Add(-int64(len(msg.data)))
-			cl.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := cl.conn.WriteMessage(websocket.TextMessage, msg.data); err != nil {
-				return
-			}
-			if msg.closeAfter {
-				return
-			}
 		case <-cl.ping:
 			cl.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := cl.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
+			continue
+		default:
+		}
+		msg, ok := cl.popSend()
+		if !ok {
+			select {
+			case <-cl.done:
+				return
+			case <-cl.sendReady:
+			case <-cl.ping:
+				cl.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := cl.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
+			}
+			continue
+		}
+		cl.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := cl.conn.WriteMessage(websocket.TextMessage, msg.data); err != nil || msg.closeAfter {
+			return
 		}
 	}
 }
 
-func (cl *client) queue(msg outbound) bool {
-	size := int64(len(msg.data))
-	if cl.queuedBytes.Add(size) <= 4<<20 {
-		select {
-		case <-cl.done:
-		case cl.send <- msg:
-			return true
-		default:
-		}
+func (cl *client) popSend() (outbound, bool) {
+	cl.sendMu.Lock()
+	defer cl.sendMu.Unlock()
+	if cl.sendHead == len(cl.send) {
+		return outbound{}, false
 	}
-	cl.queuedBytes.Add(-size)
-	return false
+	msg := cl.send[cl.sendHead]
+	cl.send[cl.sendHead] = outbound{}
+	cl.sendHead++
+	cl.queuedBytes.Add(-int64(len(msg.data)))
+	if cl.sendHead == len(cl.send) {
+		cl.send, cl.sendHead = cl.send[:0], 0
+		if cap(cl.send) > 64 {
+			cl.send = nil
+		}
+	} else if cl.sendHead > 512 && cl.sendHead*2 >= len(cl.send) {
+		n := copy(cl.send, cl.send[cl.sendHead:])
+		clear(cl.send[n:])
+		cl.send, cl.sendHead = cl.send[:n], 0
+	}
+	return msg, true
+}
+
+func (cl *client) queue(msg outbound) bool {
+	select {
+	case <-cl.done:
+		return false
+	default:
+	}
+	cl.sendMu.Lock()
+	if len(cl.send)-cl.sendHead >= 4096 || cl.queuedBytes.Load()+int64(len(msg.data)) > 4<<20 {
+		cl.sendMu.Unlock()
+		return false
+	}
+	cl.send = append(cl.send, msg)
+	cl.queuedBytes.Add(int64(len(msg.data)))
+	cl.sendMu.Unlock()
+	select {
+	case cl.sendReady <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (cl *client) enqueue(msg outbound) {

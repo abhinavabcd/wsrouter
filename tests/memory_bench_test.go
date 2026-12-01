@@ -13,7 +13,7 @@ func BenchmarkDropFeedback(b *testing.B) {
 			name = "extra-fields"
 		}
 		b.Run(name, func(b *testing.B) {
-			cl := client{send: make(chan outbound, 1), done: make(chan struct{})}
+			cl := client{sendReady: make(chan struct{}, 1), done: make(chan struct{})}
 			stamp := int64(123)
 			p := packet{Type: "text", Dest: "receiver", PacketID: "chosen", Timestamp: &stamp, Payload: strings.Repeat("x", 1024)}
 			original, _ := json.Marshal(p)
@@ -24,8 +24,7 @@ func BenchmarkDropFeedback(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				cl.drop(p, original, "rate_limited")
-				msg := <-cl.send
-				cl.queuedBytes.Add(-int64(len(msg.data)))
+				cl.popSend()
 			}
 		})
 	}
