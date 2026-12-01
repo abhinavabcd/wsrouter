@@ -1114,6 +1114,41 @@ func TestInvalidDestinationListsCloseConnection(t *testing.T) {
 	}
 }
 
+// A connection that goes silent (a frozen phone: its socket still takes writes, nothing answers the pings) is closed
+// keepAlive+10s after it last answered. A packet queued to it earlier than keepAlive before that, but within the
+// silence, never reached it either: the sender hears it failed (and wakes the user), not only of the last keepAlive's.
+func TestSilentSocketCloseFailsPacketsOfTheWholeSilence(t *testing.T) {
+	servers, urls := startCluster(t, 1)
+	source := createNode(t, urls[0].URL, "source")
+	dest := createNode(t, urls[0].URL, "dest")
+	srcConn := connectNode(t, urls[0].URL, source.token, "")
+	// keepAlive 1s, and it never reads again: its pings go unanswered
+	frozen, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(urls[0].URL, "http")+"/connect?"+tokenQuery(dest.token)+"&tcp_keep_alive=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frozen.Close()
+	waitConnections(t, servers[0], dest.id, 1)
+	data, _ := encodePacket(packet{PacketID: "frozen", Type: "data", Dest: dest.id, Payload: "lost"})
+	if err := srcConn.WriteMessage(websocket.TextMessage, data); err != nil {
+		t.Fatal(err)
+	}
+	statuses := []string{}
+	srcConn.SetReadDeadline(time.Now().Add(16 * time.Second))
+	for len(statuses) < 2 {
+		_, raw, err := srcConn.ReadMessage()
+		if err != nil {
+			break
+		}
+		if got, err := decodePacket(raw); err == nil && got.Type == "status" && got.PacketID == "frozen" {
+			statuses = append(statuses, got.Payload)
+		}
+	}
+	if len(statuses) != 2 || statuses[0] != "success" || statuses[1] != "failed" {
+		t.Fatalf("statuses for a packet the silent socket took: %v, want [success failed]", statuses)
+	}
+}
+
 func TestAutomaticSocketCloseReplaysRecentPacket(t *testing.T) {
 	servers, urls := startCluster(t, 1)
 	source := createNode(t, urls[0].URL, "source")

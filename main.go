@@ -1060,7 +1060,7 @@ func (s *server) deliver(p packet, data []byte) bool {
 		if cl.queue(outbound{data: data}) {
 			delivered = true
 			if p.replays < 3 {
-				cl.sent, cl.sentHead = pruneHistory(cl.sent, cl.sentHead, now.Add(-cl.keepAlive))
+				cl.sent, cl.sentHead = pruneHistory(cl.sent, cl.sentHead, now.Add(-cl.silence()-5*time.Second))
 				if len(cl.sent) == 0 {
 					s.recentClients.Store(cl, struct{}{})
 				}
@@ -1120,7 +1120,7 @@ func (s *server) cleanupReceipts(now time.Time) {
 	s.recentClients.Range(func(key, value any) bool {
 		cl := key.(*client)
 		cl.state.mu.Lock()
-		cl.sent, cl.sentHead = pruneHistory(cl.sent, cl.sentHead, now.Add(-cl.keepAlive))
+		cl.sent, cl.sentHead = pruneHistory(cl.sent, cl.sentHead, now.Add(-cl.silence()-5*time.Second))
 		if len(cl.sent) == 0 {
 			s.recentClients.CompareAndDelete(cl, value)
 		}
@@ -1152,12 +1152,20 @@ func (s *server) receiptCleanupLoop(ctx context.Context) {
 	}
 }
 
+// How long a dead connection can look alive: silent (no pong, nothing read) this long, it's closed. A packet queued
+// to it within that time may never have reached the other end (a frozen phone's socket still takes writes), so that
+// much and 5s more (the close comes a little after the deadline) is kept to replay to the node's other connections or
+// report offline when it closes; less left a gap where lost packets counted as delivered and nobody was woken.
+func (cl *client) silence() time.Duration {
+	return cl.keepAlive + 10*time.Second
+}
+
 func (cl *client) readLoop() {
 	defer cl.close()
 	cl.conn.SetReadLimit(1 << 20)
-	cl.conn.SetReadDeadline(time.Now().Add(cl.keepAlive + 10*time.Second))
+	cl.conn.SetReadDeadline(time.Now().Add(cl.silence()))
 	cl.conn.SetPongHandler(func(string) error {
-		return cl.conn.SetReadDeadline(time.Now().Add(cl.keepAlive + 10*time.Second))
+		return cl.conn.SetReadDeadline(time.Now().Add(cl.silence()))
 	})
 	var buffer bytes.Buffer
 	for {
@@ -1548,7 +1556,7 @@ func (cl *client) close() {
 		state.mu.Lock()
 		_, tracked := state.connections[cl]
 		delete(state.connections, cl)
-		cl.sent, cl.sentHead = pruneHistory(cl.sent, cl.sentHead, time.Now().Add(-cl.keepAlive))
+		cl.sent, cl.sentHead = pruneHistory(cl.sent, cl.sentHead, time.Now().Add(-cl.silence()-5*time.Second))
 		if !cl.normalClose.Load() {
 			replay = cl.sent[cl.sentHead:]
 		}
