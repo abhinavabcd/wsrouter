@@ -14,9 +14,9 @@ The cluster is in Poland (`europe-central2`); `nl` in the hostname is only a nam
 | StatefulSet / pod | `wsrouter-0` / `wsrouter-0-0` |
 | Service ClusterIP | `10.112.15.40` |
 | Certificate PVC | `letsencrypt-wsrouter-0-0` (1 GiB) |
-| Image tag | `europe-central2-docker.pkg.dev/sukhiba-e4413/apps/wsrouter:20261115T231250Z` |
+| Image tag | `europe-central2-docker.pkg.dev/sukhiba-e4413/apps/wsrouter:20261201T150537Z` |
 | Go builder | `golang:1.27.3-trixie` |
-| Deployed digest | `sha256:62b45fbe8af132b57f240466e75e6b7502e047e3c388db7c890a54e88171c541` |
+| Deployed digest | `sha256:4fc7a12569835ab1bb8e811d5a74de1088bc459919dd8bf75c6ca98c47e16880` |
 
 Run the commands below from this directory, using the context above.
 

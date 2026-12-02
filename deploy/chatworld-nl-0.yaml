@@ -77,7 +77,7 @@ items:
             type: RuntimeDefault
         containers:
         - name: router
-          image: europe-central2-docker.pkg.dev/sukhiba-e4413/apps/wsrouter@sha256:62b45fbe8af132b57f240466e75e6b7502e047e3c388db7c890a54e88171c541
+          image: europe-central2-docker.pkg.dev/sukhiba-e4413/apps/wsrouter@sha256:4fc7a12569835ab1bb8e811d5a74de1088bc459919dd8bf75c6ca98c47e16880
           imagePullPolicy: IfNotPresent
           command:
           - /bin/sh
